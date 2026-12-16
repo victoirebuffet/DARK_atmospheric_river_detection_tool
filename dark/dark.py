@@ -265,6 +265,16 @@ def _roll_by_largest_gap(mask: np.ndarray) -> tuple[np.ndarray, int]:
     return np.roll(mask, -seam, axis=1), -seam
 
 
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance fallback matching the historical DARK code."""
+    radius_km = 6371.0088
+    phi1, phi2 = np.deg2rad([lat1, lat2])
+    dphi = phi2 - phi1
+    dlambda = np.deg2rad(lon2 - lon1)
+    a = np.sin(dphi / 2) ** 2 + np.cos(phi1) * np.cos(phi2) * np.sin(dlambda / 2) ** 2
+    return float(2 * radius_km * np.arcsin(np.sqrt(np.clip(a, 0, 1))))
+
+
 def _legacy_centerline_length(mask: np.ndarray, lat: np.ndarray, lon: np.ndarray, periodic_longitude: bool = True) -> float:
     """The PCA/spline centreline algorithm used by the reference scripts."""
     rolled, shift = _roll_by_largest_gap(mask) if periodic_longitude else (mask, 0); lon_rolled = np.roll(lon, shift)
@@ -312,8 +322,23 @@ def _legacy_centerline_length(mask: np.ndarray, lat: np.ndarray, lon: np.ndarray
     sin = RegularGridInterpolator(grid, np.tile(np.sin(np.deg2rad(lon_rolled))[None, :], (len(lat), 1)), bounds_error=False, fill_value=np.nan)(centreline)
     cos = RegularGridInterpolator(grid, np.tile(np.cos(np.deg2rad(lon_rolled))[None, :], (len(lat), 1)), bounds_error=False, fill_value=np.nan)(centreline)
     plon = np.rad2deg(np.arctan2(sin, cos)); plon = np.mod(plon, 360) if lon.min() >= 0 else (plon + 180) % 360 - 180
-    valid = np.isfinite(plat) & np.isfinite(plon); plat, plon = plat[valid], plon[valid]
-    return float(sum(geodesic((float(plat[i]), float((plon[i] + 180) % 360 - 180)), (float(plat[i + 1]), float((plon[i + 1] + 180) % 360 - 180))).km for i in range(len(plat) - 1)))
+    valid = np.isfinite(plat) & np.isfinite(plon)
+    # The reference DARK implementation clipped spline/interpolation round-off
+    # at the poles before calling geopy.  New geopy versions reject even tiny
+    # excursions beyond ±90°, which otherwise makes the failure object- and
+    # year-dependent in polar domains.
+    plat, plon = np.clip(plat[valid], -90.0, 90.0), plon[valid]
+    length = 0.0
+    for index in range(len(plat) - 1):
+        lat1, lat2 = float(plat[index]), float(plat[index + 1])
+        lon1 = float((plon[index] + 180) % 360 - 180)
+        lon2 = float((plon[index + 1] + 180) % 360 - 180)
+        try:
+            length += geodesic((lat1, lon1), (lat2, lon2)).km
+        except ValueError:
+            # Preserve the historical fallback for an edge-case pair.
+            length += _haversine_km(lat1, lon1, lat2, lon2)
+    return float(length)
 
 
 def dark_mask(exceed: np.ndarray, area: np.ndarray, lat: np.ndarray, lon: np.ndarray, cfg: dict[str, Any]) -> np.ndarray:
